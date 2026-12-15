@@ -1,0 +1,87 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() {
+      return request.auth != null;
+    }
+    function owns(uid) {
+      return signedIn() && request.auth.uid == uid;
+    }
+    function staff() {
+      return signedIn()
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'staff';
+    }
+    function text(value, max) {
+      return value is string && value.size() > 0 && value.size() <= max;
+    }
+    function validCategory() {
+      let data = request.resource.data;
+      return data.keys().hasOnly(['name', 'mealCount'])
+        && text(data.name, 60) && data.mealCount is int && data.mealCount >= 0;
+    }
+    function validMeal() {
+      let data = request.resource.data;
+      return data.keys().hasOnly(['categoryId', 'name', 'description', 'price', 'available', 'addOns'])
+        && text(data.categoryId, 100)
+        && existsAfter(/databases/$(database)/documents/categories/$(data.categoryId))
+        && text(data.name, 80) && text(data.description, 300)
+        && data.price is int && data.price > 0 && data.price <= 9999999
+        && data.available is bool && data.addOns is list && data.addOns.size() <= 10;
+    }
+    function validOrder() {
+      let data = request.resource.data;
+      return data.keys().hasOnly([
+        'customerUid', 'customerName', 'phone', 'address', 'items', 'total',
+        'status', 'payment', 'createdAt', 'updatedAt'
+      ])
+        && owns(data.customerUid)
+        && text(data.customerName, 80) && text(data.address, 250)
+        && data.phone is string && data.phone.matches('^[+]?[0-9][0-9 -]{6,18}[0-9]$')
+        && data.items is list && data.items.size() > 0 && data.items.size() <= 30
+        && data.total is int && data.total >= 0
+        && data.status == 'placed' && data.payment == 'cashOnDelivery'
+        && data.createdAt == request.time && data.updatedAt == request.time;
+    }
+    function isNext(before, after) {
+      return (before == 'placed' && after == 'preparing')
+        || (before == 'preparing' && after == 'outForDelivery')
+        || (before == 'outForDelivery' && after == 'delivered');
+    }
+
+    match /users/{uid} {
+      allow get: if owns(uid);
+      allow create: if owns(uid)
+        && request.resource.data.keys().hasOnly(['name', 'email', 'role'])
+        && request.resource.data.name is string && request.resource.data.name.size() <= 80
+        && request.resource.data.email == request.auth.token.email
+        && request.resource.data.role == 'customer';
+      allow update: if owns(uid)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name'])
+        && text(request.resource.data.name, 80);
+    }
+
+    match /categories/{id} {
+      allow read: if signedIn();
+      allow create: if staff() && validCategory() && request.resource.data.mealCount == 0;
+      allow update: if staff() && validCategory();
+      allow delete: if staff() && resource.data.mealCount == 0;
+    }
+
+    match /meals/{id} {
+      allow read: if signedIn();
+      allow create, update: if staff() && validMeal();
+      allow delete: if staff();
+    }
+
+    match /orders/{id} {
+      // Checkout first reads its generated ID to recover an already saved order.
+      allow get: if signedIn() && (resource == null || owns(resource.data.customerUid) || staff());
+      allow list: if owns(resource.data.customerUid) || staff();
+      allow create: if signedIn() && validOrder();
+      allow update: if staff()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'updatedAt'])
+        && isNext(resource.data.status, request.resource.data.status)
+        && request.resource.data.updatedAt == request.time;
+    }
+  }
+}
